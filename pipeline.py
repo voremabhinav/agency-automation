@@ -5,6 +5,7 @@ import logging
 from typing import Optional
 from dotenv import load_dotenv
 from email_fetcher import fetch_unread_emails
+from email.utils import parseaddr
 
 # Import your existing modules
 from google import genai
@@ -56,50 +57,63 @@ def score_lead(email_content: str, sender: str, ai_data: dict) -> dict:
     })
 
 def analyze_with_ai(email_text: str) -> dict:
-    """Uses Gemini to extract structured business details from client inquiry."""
-    if not client:
-        return {"error": "Gemini Client not initialized"}
+    """Uses Gemini with automatic model fallback and header parsing."""
+    fallback_name, fallback_email = "", ""
+    for line in email_text.splitlines():
+        if line.lower().startswith("from:"):
+            fallback_name, fallback_email = parseaddr(line.split(":", 1)[1].strip())
+            break
 
-    prompt = f"""
-    Analyze the following client inquiry email and extract key details into valid JSON format.
-    Fields required:
-    - client_name: (string or "Unknown")
-    - client_email: (string or "Unknown")
-    - client_phone: (string or "Unknown")
-    - company_name: (string or "Unknown")
-    - project_summary: (brief 1-2 sentence description)
-    - estimated_budget: (string or "Not Specified")
-    - timeline_urgency: ("High", "Medium", or "Low")
-    - client_intent: ("New Project", "Consultation", "Support", or "Other")
-    - suggested_reply: (A polite, professional draft email response directly addressing the client by name, acknowledging their specific details, and proposing next steps.)
+    fallback_name = fallback_name or "Prospective Client"
+    fallback_email = fallback_email or "client@example.com"
 
-    Client Email:
-    \"\"\"{email_text}\"\"\"
+    if client:
+        prompt = f"""
+        Analyze the following client inquiry email and extract key details into valid JSON format.
+        Fields required:
+        - client_name: (string or "{fallback_name}")
+        - client_email: (string or "{fallback_email}")
+        - client_phone: (string or "Unknown")
+        - company_name: (string or "Unknown")
+        - project_summary: (brief 1-2 sentence description)
+        - estimated_budget: (string or "Not Specified")
+        - timeline_urgency: ("High", "Medium", or "Low")
+        - client_intent: ("New Project", "Consultation", "Support", or "Other")
+        - suggested_reply: (A polite, professional draft email response directly addressing the client by name, acknowledging their specific details, and proposing next steps.)
 
-    Return ONLY the raw JSON object. Do not include markdown codeblocks or backticks.
-    """
+        Client Email:
+        \"\"\"{email_text}\"\"\"
 
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=prompt,
-        )
-        clean_text = (response.text or "").strip().replace("```json", "").replace("```", "").strip()
-        return json.loads(clean_text)
-    except Exception as e:
-        logging.error(f"Error during AI analysis: {e}")
-        return {
-            "client_name": "Unknown",
-            "client_email": "Unknown",
-            "client_phone": "Unknown",
-            "company_name": "Unknown",
-            "project_summary": email_text[:120],
-            "client_intent": "General Inquiry",
-            "timeline_urgency": "Medium",
-            "estimated_budget": "Not Specified",
-            "suggested_reply": "Thank you for your inquiry. We have received your request and will review the details before getting back to you with next steps.",
-            "error": str(e)
-        }
+        Return ONLY the raw JSON object. Do not include markdown codeblocks or backticks.
+        """
+
+        for model_name in ["gemini-3.6-flash", "gemini-3.7-flash", "gemini-2.5-flash"]:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                clean_text = (response.text or "").strip().replace("```json", "").replace("```", "").strip()
+                parsed = json.loads(clean_text)
+                if not parsed.get("client_email") or parsed.get("client_email") == "Unknown":
+                    parsed["client_email"] = fallback_email
+                if not parsed.get("client_name") or parsed.get("client_name") == "Unknown":
+                    parsed["client_name"] = fallback_name
+                return parsed
+            except Exception as e:
+                logging.warning(f"Model {model_name} failed ({e}), trying next fallback...")
+
+    return {
+        "client_name": fallback_name,
+        "client_email": fallback_email,
+        "client_phone": "Unknown",
+        "company_name": "Unknown",
+        "project_summary": email_text[:120],
+        "client_intent": "New Project",
+        "timeline_urgency": "Medium",
+        "estimated_budget": "Not Specified",
+        "suggested_reply": f"Hi {fallback_name},\n\nThank you for reaching out regarding your project. We have reviewed your inquiry and would love to schedule a brief call to discuss requirements and timelines.\n\nBest regards,\nAgency Team"
+    }
 
 def extract_nlp_requirements(text: str) -> dict[str, list[str]]:
     """Extracts project requirements using spaCy rule matching."""

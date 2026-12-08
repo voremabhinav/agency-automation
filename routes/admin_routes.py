@@ -1,7 +1,6 @@
 from functools import wraps
 import datetime
 import os
-
 import jwt
 from flask import Blueprint, request, jsonify
 from db import get_db_connection
@@ -50,32 +49,87 @@ def token_required(allowed_roles=None):
         return decorated
     return decorator
 
-
 @admin_bp.route("/api/leads/approve", methods=["POST"])
 @token_required(allowed_roles=["HR", "ADMIN"])
 def approve_lead():
     data = request.get_json() or {}
+    lead_id = data.get("leadId")
     client_email = data.get("clientEmail")
     client_phone = data.get("clientPhone")
     ai_draft = data.get("generatedReply")
 
-    if not client_email or not ai_draft:
-        return jsonify({
-            "error": "clientEmail and generatedReply are required."
-        }), 400
+    connection = get_db_connection()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        if lead_id:
+            cursor.execute("SELECT email, phone, suggested_reply FROM leads WHERE id = %s", (lead_id,))
+            row = cursor.fetchone()
+            if row:
+                client_email = client_email or row.get("email")
+                client_phone = client_phone or row.get("phone")
+                ai_draft = ai_draft or row.get("suggested_reply")
+
+            cursor.execute(
+                "UPDATE leads SET hr_status = 'APPROVED', status = 'APPROVED' WHERE id = %s",
+                (lead_id,)
+            )
+        elif client_email:
+            cursor.execute(
+                "UPDATE leads SET hr_status = 'APPROVED', status = 'APPROVED' WHERE email = %s",
+                (client_email,)
+            )
+        connection.commit()
+    except Exception as e:
+        connection.rollback()
+        return jsonify({"error": f"Database update failed: {str(e)}"}), 500
+    finally:
+        cursor.close()
+        connection.close()
+
+    if not client_email or "@" not in client_email:
+        return jsonify({"error": f"Invalid client email on lead: {client_email}"}), 400
 
     email_sent = send_ai_email(client_email, ai_draft)
-    whatsapp_sent = False
-    if client_phone:
-        whatsapp_sent = send_ai_whatsapp(client_phone, ai_draft)
+    valid_phone = client_phone and client_phone not in ("0000000000", "Unknown", "No Phone Provided")
+    whatsapp_sent = send_ai_whatsapp(client_phone, ai_draft) if valid_phone else False
 
     return jsonify({
-        "message": "Lead approved!",
+        "message": "Lead approved & email sent!" if email_sent else "Lead approved (check terminal for SMTP log).",
         "email_sent": email_sent,
         "whatsapp_sent": whatsapp_sent,
-        "whatsapp_triggered": bool(client_phone),
     }), 200
+@admin_bp.route("/api/leads/reject", methods=["POST"])
+@token_required(allowed_roles=["HR", "ADMIN"])
+def reject_lead():
+    data = request.get_json() or {}
+    lead_id = data.get("leadId")
+    client_email = data.get("clientEmail")
 
+    if not lead_id and not client_email:
+        return jsonify({"error": "leadId or clientEmail is required."}), 400
+
+    connection = get_db_connection()
+    cursor = connection.cursor()
+    try:
+        if lead_id:
+            cursor.execute(
+                "UPDATE leads SET hr_status = 'REJECTED', status = 'REJECTED' WHERE id = %s",
+                (lead_id,)
+            )
+        else:
+            cursor.execute(
+                "UPDATE leads SET hr_status = 'REJECTED', status = 'REJECTED' WHERE email = %s",
+                (client_email,)
+            )
+        connection.commit()
+    except Exception as e:
+        connection.rollback()
+        return jsonify({"error": f"Database update failed: {str(e)}"}), 500
+    finally:
+        cursor.close()
+        connection.close()
+
+    return jsonify({"message": "Lead rejected."}), 200
 
 
 @admin_bp.route("/api/admins", methods=["POST"])
